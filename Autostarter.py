@@ -19,10 +19,19 @@ import win32gui, win32con, win32ui
 import sys
 import ctypes
 import shutil
+from pathlib import Path
+import winreg
 from pyrr.rectangle import left
 
 # ----------------------------
-CONFIG_FILE = "config.json"
+APP_DATA_DIR = os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "Autostarter")
+os.makedirs(APP_DATA_DIR, exist_ok=True)
+CONFIG_FILE = os.path.join(APP_DATA_DIR, "config.json")
+# Einmalige Übernahme der bisherigen Konfiguration aus dem Programmordner.
+_legacy_config = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "config.json")
+if not os.path.exists(CONFIG_FILE) and os.path.isfile(_legacy_config):
+    try: shutil.copy2(_legacy_config, CONFIG_FILE)
+    except OSError: CONFIG_FILE = _legacy_config
 ICON_DIR = "icons"
 os.makedirs(ICON_DIR, exist_ok=True)
 app_buttons_left = {}
@@ -73,6 +82,28 @@ def save_config():
         json.dump(config,f,indent=4)
 
 config = load_config()
+_device_slug = re.sub(r"[^a-z0-9_]+", "_", str(config.get("mqtt_device_name", socket.gethostname())).lower()).strip("_") or "windows_pc"
+_topic_prefix = str(config.get("mqtt_topic", "autostarter")).strip().strip("/")
+response_topic = f"{_topic_prefix}/{_device_slug}/response"
+auto_updates_topic = f"{_topic_prefix}/{_device_slug}/auto_updates"
+
+SERVICE_HOST, SERVICE_PORT = "127.0.0.1", 65433
+def service_command(command):
+    """Steuert den lokalen Autostarter-Dienst über die nur lokal gebundene IPC."""
+    try:
+        with socket.create_connection((SERVICE_HOST, SERVICE_PORT), timeout=2) as sock:
+            sock.sendall(command.encode("utf-8"))
+        return True
+    except OSError:
+        return False
+
+def ensure_service_started():
+    # Die Installationsroutine konfiguriert den Dienst auf automatischen Start.
+    # Bei einem erneuten GUI-Start nach Tray-Beenden wird er wieder gestartet.
+    try:
+        subprocess.run(["sc.exe", "start", "AutostarterService"], capture_output=True, timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        pass
 
 # ----------------------------
 # SINGLE INSTANCE LOCK
@@ -170,6 +201,80 @@ def add_to_startup():
 # APP LIST
 BLACKLIST = []
 
+
+def find_steam_exe():
+    candidates = []
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for key_path in (r"Software\Valve\Steam", r"Software\WOW6432Node\Valve\Steam"):
+            try:
+                with winreg.OpenKey(hive, key_path) as key:
+                    for value_name in ("SteamExe", "InstallPath"):
+                        try:
+                            value, _ = winreg.QueryValueEx(key, value_name)
+                            candidates.append(value)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+    candidates += [
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Steam", "steam.exe"),
+        r"C:\Program Files\Steam\steam.exe",
+    ]
+    for candidate in candidates:
+        candidate = os.path.expandvars(str(candidate).strip().strip('"'))
+        if os.path.isdir(candidate):
+            candidate = os.path.join(candidate, "steam.exe")
+        if os.path.isfile(candidate) and os.path.basename(candidate).lower() == "steam.exe":
+            return os.path.abspath(candidate)
+    return None
+
+
+def get_steam_games():
+    steam_exe = find_steam_exe()
+    if not steam_exe:
+        return []
+    root = os.path.dirname(steam_exe)
+    libraries = [root]
+    vdf = os.path.join(root, "steamapps", "libraryfolders.vdf")
+    try:
+        text_vdf = Path(vdf).read_text(encoding="utf-8", errors="replace")
+        for raw in re.findall(r'"path"\s*"((?:[^"\\]|\\.)*)"', text_vdf):
+            path = os.path.normpath(raw.replace("\\\\", "\\"))
+            if os.path.isdir(path) and path not in libraries:
+                libraries.append(path)
+    except OSError:
+        pass
+
+    games, seen = [], set()
+    for library in libraries:
+        steamapps = os.path.join(library, "steamapps")
+        if not os.path.isdir(steamapps):
+            continue
+        for manifest in Path(steamapps).glob("appmanifest_*.acf"):
+            try:
+                data = manifest.read_text(encoding="utf-8", errors="replace")
+                appid = re.search(r'"appid"\s*"(\d+)"', data)
+                name = re.search(r'"name"\s*"([^"]+)"', data)
+                folder = re.search(r'"installdir"\s*"([^"]+)"', data)
+                if not (appid and name and folder):
+                    continue
+                appid = appid.group(1)
+                install_dir = os.path.join(steamapps, "common", folder.group(1))
+                if appid in seen or not os.path.isdir(install_dir):
+                    continue
+                target = f"steam://rungameid/{appid}"
+                games.append({
+                    "name": f"Steam · {name.group(1)}", "path": target,
+                    "exe": steam_exe, "launch_target": target,
+                    "app_id": appid, "install_dir": os.path.abspath(install_dir),
+                    "process_name": f"steam:{appid}", "is_steam": True,
+                })
+                seen.add(appid)
+            except (OSError, UnicodeError):
+                continue
+    return games
+
+
 def get_apps_names():
     paths = [
         os.path.join(os.environ["PROGRAMDATA"], "Microsoft\\Windows\\Start Menu\\Programs"),
@@ -190,6 +295,10 @@ def get_apps_names():
                     if exe_name in BLACKLIST: continue
                     apps.append({"name":name,"path":full_path,"exe":exe_path})
                     seen.add(name.lower())
+    for game in get_steam_games():
+        if game["name"].casefold() not in seen:
+            apps.append(game)
+            seen.add(game["name"].casefold())
     return sorted(apps,key=lambda x:x["name"].lower())
 
 apps_list = get_apps_names()
@@ -253,6 +362,10 @@ def socket_listener():
         data = conn.recv(1024)
         if data == b"SHOW":
             app.after(0, restore_window)
+        elif data.startswith(b"SERVICE|"):
+            payload = data[8:].decode("utf-8", "replace").strip()
+            if payload.startswith(("UPDATE_", "AUTO_UPDATES_")):
+                app.after(0, lambda value=payload: handle_service_update_command(value))
         conn.close()
 def restore_window():
     app.deiconify()
@@ -433,13 +546,13 @@ def populate_scrollframes():
         # LEFT BUTTON
         btn1 = ctk.CTkButton(scroll_frame1, text=a["name"], image=icon,
                              compound="left", anchor="w", fg_color=btn_color)
-        btn1.configure(command=lambda path=a["exe"], b=btn1: select_app(path, 1, b))
+        btn1.configure(command=lambda path=a.get("launch_target", a["exe"]), b=btn1: select_app(path, 1, b))
         btn1.pack(fill="x", pady=2)
 
         # RIGHT BUTTON
         btn2 = ctk.CTkButton(scroll_frame2, text=a["name"], image=icon,
                              compound="left", anchor="w", fg_color=btn_color)
-        btn2.configure(command=lambda path=a["exe"], b=btn2: select_app(path, 2, b))
+        btn2.configure(command=lambda path=a.get("launch_target", a["exe"]), b=btn2: select_app(path, 2, b))
         btn2.pack(fill="x", pady=2)
 
         # Mapping
@@ -558,6 +671,21 @@ def populate_scrollframes():
         btn1.bind("<Button-3>", create_menu)
         btn2.bind("<Button-3>", create_menu)
 
+def get_app_record(target):
+    target = str(target)
+    return next((x for x in apps_list if str(x.get("launch_target", x.get("exe"))) == target), None)
+
+
+def launch_app_target(target):
+    target = str(target)
+    if target.lower().startswith("steam://"):
+        os.startfile(target)
+    elif os.path.isfile(target):
+        subprocess.Popen([target], shell=False)
+    else:
+        raise FileNotFoundError(target)
+
+
 # ----------------------------
 # RULES
 list_frame=ctk.CTkFrame(app)
@@ -568,28 +696,46 @@ def refresh_list():
     for i,rule in enumerate(config["rules"]):
         frame=ctk.CTkFrame(list_frame)
         frame.pack(fill="x",pady=5)
-        icon=get_icon(rule["app2_path"])
+        target_record = get_app_record(rule["app2_path"])
+        icon_path = target_record.get("exe") if target_record else rule["app2_path"]
+        icon=get_icon(icon_path)
         ctk.CTkLabel(frame,image=icon,text="").pack(side="left",padx=5)
-        ctk.CTkLabel(frame,text=f"{rule['app1_name']} ➜ {rule['app2_name']}").pack(side="left")
+        ctk.CTkLabel(frame,text=f"{rule.get('app1_label', rule['app1_name'])} ➜ {rule['app2_name']}").pack(side="left")
         ctk.CTkButton(frame,text="Überschreiben",command=lambda i=i: edit_rule(i)).pack(side="right")
         ctk.CTkButton(frame,text="Löschen",fg_color="red",command=lambda i=i: delete_rule(i)).pack(side="right")
 
 def add_rule():
     if selected_app1 and selected_app2:
+        source = get_app_record(selected_app1) or {}
+        target = get_app_record(selected_app2) or {}
         config["rules"].append({
-            "app1_name":os.path.basename(selected_app1),
-            "app2_name":os.path.basename(selected_app2),
-            "app2_path":selected_app2
+            "app1_name": source.get("process_name", os.path.basename(selected_app1)),
+            "app1_label": source.get("name", os.path.basename(selected_app1)),
+            "app1_process_dir": source.get("install_dir", ""),
+            "app1_is_steam": bool(source.get("is_steam", False)),
+            "app1_steam_app_id": source.get("app_id", ""),
+            "app2_name": target.get("name", os.path.basename(selected_app2)),
+            "app2_path": selected_app2,
+            "app2_is_steam": bool(target.get("is_steam", False)),
+            "app2_steam_app_id": target.get("app_id", "")
         })
         save_config()
         refresh_list()
 
 def edit_rule(i):
     if selected_app1 and selected_app2:
-        config["rules"][i]={
-            "app1_name":os.path.basename(selected_app1),
-            "app2_name":os.path.basename(selected_app2),
-            "app2_path":selected_app2
+        source = get_app_record(selected_app1) or {}
+        target = get_app_record(selected_app2) or {}
+        config["rules"][i] = {
+            "app1_name": source.get("process_name", os.path.basename(selected_app1)),
+            "app1_label": source.get("name", os.path.basename(selected_app1)),
+            "app1_process_dir": source.get("install_dir", ""),
+            "app1_is_steam": bool(source.get("is_steam", False)),
+            "app1_steam_app_id": source.get("app_id", ""),
+            "app2_name": target.get("name", os.path.basename(selected_app2)),
+            "app2_path": selected_app2,
+            "app2_is_steam": bool(target.get("is_steam", False)),
+            "app2_steam_app_id": target.get("app_id", "")
         }
         save_config()
         refresh_list()
@@ -1094,6 +1240,15 @@ def automatic_update_worker():
             set_update_status(f"Update-Zeitplanfehler: {exc}")
         time.sleep(60)
 
+def handle_service_update_command(payload):
+    # MQTT läuft im Windows-Dienst; Updateaktionen bleiben im Benutzerprozess.
+    class ServiceResponse:
+        def publish(self, topic, payload, *args, **kwargs):
+            safe_topic = str(topic).replace("|", "_")
+            safe_payload = str(payload).replace("|", "_")
+            service_command(f"PUB|{safe_topic}|{safe_payload}")
+    handle_remote_update_command(payload, ServiceResponse())
+
 def handle_remote_update_command(payload, client):
     command = payload.strip()
     if command == "UPDATE_CHECK":
@@ -1388,16 +1543,13 @@ def mqtt_worker():
 def start_mqtt():
     if not config.get("mqtt", False):
         return
-    mqtt_stop_event.clear()
-    threading.Thread(target=mqtt_worker, daemon=True).start()
+    ensure_service_started()
+    app.after(1500, lambda: set_mqtt_status("MQTT wird vom Autostarter-Hintergrunddienst verwaltet"))
 
 def stop_mqtt(show_disabled=True):
-    mqtt_stop_event.set()
-    if mqtt_client is not None:
-        try:
-            mqtt_client.disconnect()
-        except Exception:
-            pass
+    # Beim Ausschalten der MQTT-Funktion bleibt der Dienst für spätere
+    # Einstellungen aktiv; er liest mqtt=false und trennt seine Verbindung.
+    service_command("RELOAD")
     if show_disabled:
         set_mqtt_status("MQTT ist deaktiviert")
 
@@ -1410,13 +1562,20 @@ def save_mqtt_settings():
     config["mqtt_device_name"] = mqtt_device_name_entry.get().strip()
     config["mqtt_username"] = mqtt_username_entry.get().strip()
     config["mqtt_password"] = mqtt_password_entry.get()
+    global response_topic, auto_updates_topic
+    _slug_now = re.sub(r"[^a-z0-9_]+", "_", config["mqtt_device_name"].lower()).strip("_") or "windows_pc"
+    _prefix_now = config["mqtt_topic"].strip().strip("/")
+    response_topic = f"{_prefix_now}/{_slug_now}/response"
+    auto_updates_topic = f"{_prefix_now}/{_slug_now}/auto_updates"
     save_config()
 
     if config.get("mqtt", False):
-        stop_mqtt(show_disabled=False)
-        app.after(300, start_mqtt)
+        ensure_service_started()
+        service_command("RELOAD")
+        set_mqtt_status("MQTT-Einstellungen gespeichert; Dienst verbindet neu")
     else:
-        stop_mqtt(show_disabled=True)
+        service_command("RELOAD")
+        set_mqtt_status("MQTT ist deaktiviert")
 
 def mqtt_settings():
     toggle_settings()
@@ -1426,24 +1585,53 @@ def mqtt_settings():
 # ----------------------------
 # WATCHER
 already_started=set()
+
 def is_running(name):
+    wanted = str(name).casefold()
     for p in psutil.process_iter(["name"]):
-        if p.info["name"]==name:
-            return True
+        try:
+            if (p.info.get("name") or "").casefold() == wanted:
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return False
+
+def steam_game_is_running(install_dir):
+    if not install_dir or not os.path.isdir(install_dir):
+        return False
+    prefix = os.path.normcase(os.path.abspath(install_dir)) + os.sep
+    for p in psutil.process_iter(["exe"]):
+        try:
+            exe = p.info.get("exe")
+            if exe and os.path.normcase(os.path.abspath(exe)).startswith(prefix):
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
     return False
 
 def watcher():
     while True:
-        for rule in config["rules"]:
-            key=rule["app1_name"]
-            if is_running(rule["app1_name"]):
-                if key not in already_started:
-                    if not is_running(rule["app2_name"]):
-                        subprocess.Popen(f'"{rule["app2_path"]}"',shell=False)
+        try:
+            for i, rule in enumerate(list(config.get("rules", []))):
+                # Regeln anhand ihrer tatsächlichen Quelle/Ziel-Kombination verfolgen.
+                # Steam-Quellen werden über den Installationsordner erkannt, da der
+                # Prozessname je nach Spiel und Launcher unterschiedlich sein kann.
+                key = f"{rule.get('app1_name')}:{rule.get('app2_path')}"
+                source_dir = rule.get("app1_process_dir", "")
+                is_steam_source = bool(rule.get("app1_is_steam")) or str(rule.get("app1_name", "")).startswith("steam:")
+                active = steam_game_is_running(source_dir) if is_steam_source and source_dir else is_running(rule.get("app1_name", ""))
+                if active and key not in already_started:
+                    target = rule.get("app2_path", "")
+                    target_record = get_app_record(target)
+                    if target_record and target_record.get("is_steam"):
+                        launch_app_target(target)
+                    elif not is_running(os.path.basename(target)):
+                        launch_app_target(target)
                     already_started.add(key)
-            else:
-                if key in already_started:
-                    already_started.remove(key)
+                elif not active:
+                    already_started.discard(key)
+        except Exception as exc:
+            print(f"Autostart-Regel Fehler: {exc}")
         time.sleep(2)
 
 threading.Thread(target=watcher,daemon=True).start()
@@ -1460,9 +1648,10 @@ def on_show(icon, item):
 def on_quit(icon, item):
     global tray_icon
 
-    stop_mqtt()
     config["is_open"] = False
     save_config()
+    # Der Dienst wird beim nächsten Windows-Start automatisch wieder gestartet.
+    service_command("STOP")
 
     if tray_icon:
         tray_icon.stop()
@@ -1525,10 +1714,12 @@ def toggle_autostart():
 def toggle_mqtt():
     config["mqtt"] = bool(mqtt_switch.get())
     save_config()
+    ensure_service_started()
+    service_command("RELOAD")
     if config["mqtt"]:
-        start_mqtt()
+        set_mqtt_status("MQTT wird vom Hintergrunddienst gestartet")
     else:
-        stop_mqtt()
+        set_mqtt_status("MQTT ist deaktiviert")
 
 autostart_switch = ctk.CTkSwitch(settings_frame,text="Autostart aktivieren",command=toggle_autostart)
 autostart_switch.select() if config.get("autostart", True) else autostart_switch.deselect()
@@ -1667,9 +1858,11 @@ ctk.CTkButton(settings_frame,text="Schließen",command=toggle_settings).pack(pad
 
 # ----------------------------
 # START
+add_to_startup()
+
+ensure_service_started()
 if config.get("mqtt", False):
-    set_mqtt_status("Verbinde mit gespeichertem MQTT-Broker ...")
-    start_mqtt()
+    set_mqtt_status("MQTT wird vom Autostarter-Hintergrunddienst verwaltet")
 else:
     set_mqtt_status("MQTT ist deaktiviert")
 
